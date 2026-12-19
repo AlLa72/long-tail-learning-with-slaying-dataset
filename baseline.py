@@ -14,6 +14,7 @@ from sklearn.metrics import accuracy_score, balanced_accuracy_score, f1_score, r
 from sklearn.model_selection import StratifiedGroupKFold
 
 
+# The revision and checksum pin the default dataset to a reproducible snapshot.
 DATA_REVISION = "f9f3324d94e281d02825fe8539339a3cf205417e"
 DATA_URL = f"https://huggingface.co/datasets/leonorv/slaying/resolve/{DATA_REVISION}/slaying.json"
 DATA_SHA256 = "60d4fc10a959bee2f357d45abc53847a55019e79bad8d4be2eccbec14f257af2"
@@ -38,14 +39,18 @@ def prepare_examples(rows, min_terms):
     examples = []
     terms_by_label = defaultdict(set)
     for row in rows:
+        # The used softmax loss expects exactly one target class per example.
         if len(row["communities"]) != 1:
             continue
         label = row["communities"][0]
+        # Group case and whitespace variants so examples of a term stay together.
+        # The text fields are model inputs and the community annotation is the target.
         term_group = " ".join(row["term"].casefold().split())
         document = "\n".join(row[field] for field in ("term", "definition", "sentence"))
         examples.append((document, label, term_group))
         terms_by_label[label].add(term_group)
 
+    # Count distinct terms so repeated sentences cannot qualify a label for inclusion.
     class_names = sorted(label for label, terms in terms_by_label.items() if len(terms) >= min_terms)
     if len(class_names) < 2:
         raise ValueError("At least two labels must meet --min-terms.")
@@ -57,6 +62,7 @@ def prepare_examples(rows, min_terms):
             f"{label} ({len(terms_by_label[label])})" for label in excluded
         ))
 
+    # Sorted labels give target IDs, priors, and model outputs the same column order.
     label_to_index = {label: index for index, label in enumerate(class_names)}
     documents, targets, groups = zip(*(
         (document, label_to_index[label], group)
@@ -66,6 +72,7 @@ def prepare_examples(rows, min_terms):
 
 
 def split_by_term(targets, groups, num_classes, seed):
+    # A row-level split could put the same term and definition in both sets.
     splitter = StratifiedGroupKFold(n_splits=5, shuffle=True, random_state=seed)
     class_counts = np.bincount(targets, minlength=num_classes)
     best_split = None
@@ -95,10 +102,13 @@ def loss_and_gradient(parameters, text_features, labels, logit_offsets):
 
     # Eq. (10): cross-entropy of f(x) + tau * log(training_class_prior).
     adjusted_logits = text_features @ weights + bias + logit_offsets
+    # Compute log-softmax directly for numerical stability.
     log_probabilities = adjusted_logits - logsumexp(adjusted_logits, axis=1, keepdims=True)
     cross_entropy = -log_probabilities[row_indices, labels].mean()
+    # Regularize the text weights while leaving each class intercept unpenalized.
     penalty = 0.5 * L2_STRENGTH * np.sum(weights**2)
 
+    # The gradient with respect to each logit is softmax minus the one-hot target.
     residual = np.exp(log_probabilities)
     residual[row_indices, labels] -= 1.0
     residual /= len(labels)
@@ -108,6 +118,7 @@ def loss_and_gradient(parameters, text_features, labels, logit_offsets):
 
 
 def fit_classifier(features, labels, logit_offsets):
+    # Each class has one weight per text feature plus a bias term.
     initial_parameters = np.zeros((features.shape[1] + 1) * len(logit_offsets))
     fit = minimize(
         loss_and_gradient,
@@ -129,10 +140,12 @@ def run(args):
     train, test = split_by_term(targets, groups, len(classes), args.seed)
     train_counts = np.bincount(targets[train], minlength=len(classes))
     test_counts = np.bincount(targets[test], minlength=len(classes))
+    # Estimate class frequencies from training rows to avoid using test labels in the loss.
     priors = train_counts / len(train)
     print(f"Split (seed={args.seed}): {len(train)} train, {len(test)} test")
     print(f"Distinct terms: {len(set(groups[train]))} train, {len(set(groups[test]))} test")
 
+    # Learn the vocabulary and IDF weights on training text, then reuse them at test time.
     vectorizer = TfidfVectorizer(ngram_range=(1, 2), min_df=2, sublinear_tf=True)
     train_features = vectorizer.fit_transform(documents[train])
     test_features = vectorizer.transform(documents[test])
@@ -141,6 +154,7 @@ def run(args):
     recall_by_method = []
     print("\nHeld-out metrics")
     print(f"{'Method':<26} {'Accuracy':>10} {'Balanced acc.':>14} {'Macro F1':>10}")
+    # Both methods use the same model, features, and split. Only the loss offsets differ.
     for name, offsets in (
         ("Ordinary cross-entropy", np.zeros(len(classes))),
         (f"Logit adjustment (tau={args.tau:g})", args.tau * np.log(priors)),
@@ -149,6 +163,7 @@ def run(args):
         # The training-time method predicts from the raw logits (no offset).
         predictions = (test_features @ weights + bias).argmax(axis=1)
         accuracy = accuracy_score(targets[test], predictions)
+        # Balanced accuracy averages recall across communities, giving each equal weight.
         balanced_accuracy = balanced_accuracy_score(targets[test], predictions)
         macro_f1 = f1_score(targets[test], predictions, average="macro", zero_division=0)
         recall_by_method.append(recall_score(targets[test], predictions, average=None))
